@@ -240,6 +240,7 @@ impl Desktop {
             ServerTab::Config => self.settings_editor(window, cx),
             ServerTab::Hardware => hardware::detail(s, width, cx),
             ServerTab::Log => self.log_view(cx),
+            ServerTab::Console => self.console_area(cx),
             ServerTab::Requests => readouts::activity(s, width, false, cx),
             _ => {
                 let mut body = col().gap(px(24.));

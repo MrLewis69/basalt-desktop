@@ -9,6 +9,7 @@ pub enum ServerTab {
     Versions,
     Config,
     Log,
+    Console,
     Catalog,
     Installed,
     Downloads,
@@ -22,7 +23,7 @@ impl ServerTab {
     pub fn for_page(page: Page) -> &'static [Self] {
         use ServerTab::*;
         match page {
-            Page::Engine => &[Overview, Requests, Hardware, Versions, Config, Log],
+            Page::Engine => &[Overview, Requests, Hardware, Versions, Config, Log, Console],
             Page::Models => &[Catalog, Installed, Downloads, Storage],
             Page::Settings => &[Connections, Api, About],
             _ => &[],
@@ -37,6 +38,7 @@ impl ServerTab {
             Versions => "Versions",
             Config => "Config",
             Log => "Log",
+            Console => "Console",
             Catalog => "Catalog",
             Installed => "Installed",
             Downloads => "Downloads",
