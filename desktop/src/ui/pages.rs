@@ -216,7 +216,7 @@ impl Desktop {
             Page::Settings => self.settings(width, cx),
             _ => unreachable!(),
         };
-        let fill = s.tab() == ServerTab::Log;
+        let fill = matches!(s.tab(), ServerTab::Log | ServerTab::Console);
         let contents = col()
             .w_full()
             .max_w(px(936.))

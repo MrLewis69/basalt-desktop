@@ -10,6 +10,7 @@ mod changes_panel;
 mod code;
 mod composer_view;
 mod config_view;
+mod console_view;
 mod conversation;
 mod dialog;
 mod engine_view;
@@ -64,6 +65,7 @@ type Cx<'a> = Context<'a, Desktop>;
 pub(crate) struct Desktop {
     #[cfg(target_os = "macos")]
     preview: preview::Slot,
+    console: console_view::Slot,
     host: Option<basalt_desktop::host::Session>,
     pub(crate) s: State,
     source: Entity<Input>,
@@ -467,6 +469,7 @@ impl Desktop {
         Self {
             #[cfg(target_os = "macos")]
             preview: Default::default(),
+            console: Default::default(),
             source,
             file_image: Default::default(),
             thought_clocks: Default::default(),
@@ -730,6 +733,7 @@ impl Render for Desktop {
         #[cfg(any(test, debug_assertions))]
         let started = Instant::now();
         tally("draws", 1);
+        self.reconcile_console();
         #[cfg(target_os = "macos")]
         self.reconcile_preview();
         if self.s.modal.is_some() && self.s.picks.opening.is_some_and(|t| t.elapsed().as_millis() < 200) {

@@ -8,6 +8,7 @@ pub mod changes;
 pub mod chat;
 pub mod checks;
 pub mod composer;
+pub mod console;
 pub mod context_usage;
 pub mod demo;
 pub mod downloads;
