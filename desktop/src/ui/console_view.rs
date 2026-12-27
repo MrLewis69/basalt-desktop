@@ -83,37 +83,36 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let key = url.clone();
-            let needs_load = slot.borrow().key.as_ref() != Some(&key);
-            if !active(s) {
-                return label("Preparing console…", 14., shell::SOFT).flex_1();
-            }
             div().flex_1().min_h_0().w_full().child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, app| {
-                        let mut state = slot.borrow_mut();
-                        let result = if needs_load {
-                            state.view = None;
+                        // Take short borrows only: build_as_child can trigger a re-entrant paint of
+                        // this canvas, and holding a borrow across it would panic.
+                        let needs_load = slot.borrow().key.as_ref() != Some(&key);
+                        if needs_load {
+                            slot.borrow_mut().view = None;
                             let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
-                            basalt_desktop::console::builder(&origin, &key)
+                            match basalt_desktop::console::builder(&origin, &key)
                                 .with_bounds(rect(bounds))
                                 .build_as_child(window)
-                                .map(|view| {
+                            {
+                                Ok(view) => {
+                                    let mut state = slot.borrow_mut();
                                     state.key = Some(key);
                                     state.view = Some(view);
-                                })
-                        } else if let Some(view) = &state.view {
-                            view.set_bounds(rect(bounds))
-                        } else {
-                            return;
-                        };
-                        if let Err(e) = result {
-                            window.defer(app, move |w, app| {
-                                let _ = weak.update(app, |ui, cx| {
-                                    ui.s.error = format!("Unable to open the engine console. {e}");
-                                    ui.sync(w, cx);
-                                });
-                            });
+                                }
+                                Err(e) => {
+                                    window.defer(app, move |w, app| {
+                                        let _ = weak.update(app, |ui, cx| {
+                                            ui.s.error = format!("Unable to open the engine console. {e}");
+                                            ui.sync(w, cx);
+                                        });
+                                    });
+                                }
+                            }
+                        } else if let Some(view) = &slot.borrow().view {
+                            let _ = view.set_bounds(rect(bounds));
                         }
                     },
                 )
