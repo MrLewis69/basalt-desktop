@@ -280,7 +280,19 @@ impl State {
             "hardware" => self.fit_hardware(v["data"].clone()),
             "server" => {
                 let changed = self.server["state"] != v["state"] || self.server["pid"] != v["pid"];
-                self.server = v.clone();
+                // The event carries only what changed: merge it into the last
+                // full status so the fields it omits (port, command, health, engine) survive.
+                if !self.server.is_object() {
+                    self.server = json!({});
+                }
+                match v.as_object() {
+                    Some(fields) => {
+                        for (key, val) in fields {
+                            self.server[key.as_str()] = val.clone();
+                        }
+                    }
+                    None => self.server = v.clone(),
+                }
                 if v["state"] != "running" || changed {
                     if self.modal.as_deref() == Some("engine-model-menu") {
                         self.modal = None;
@@ -777,6 +789,19 @@ mod tests {
         assert_eq!(s.start_page(), Page::Engine);
         s.server = json!({"state":"running"});
         assert_eq!(s.start_page(), Page::Chat);
+    }
+    #[test]
+    fn server_events_keep_the_fields_they_do_not_carry() {
+        let server =
+            json!({"state":"stopped","port":8080,"command":["serve"],"health":{"images":true},"engine":"v0.11.0"});
+        let mut s = State { server, ..Default::default() };
+        s.stream(&json!({"type":"server","state":"running","pid":7}));
+        assert_eq!(s.server["state"], "running");
+        assert_eq!(s.server["pid"], 7);
+        assert_eq!(s.server["port"], 8080);
+        assert_eq!(s.server["command"], json!(["serve"]));
+        assert_eq!(s.server["health"]["images"], true);
+        assert_eq!(s.server["engine"], "v0.11.0");
     }
     #[test]
     fn switching_discards_outdated_requests() {
