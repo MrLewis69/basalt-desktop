@@ -22,8 +22,12 @@ pub type Slot = Rc<RefCell<Console>>;
 
 /// Whether the pane shows the live console: the Engine page, the Console tab,
 /// no modal over it, and the engine running with a console URL.
-fn active(s: &State) -> bool {
-    s.page == Page::Engine && s.tab() == ServerTab::Console && s.modal.is_none()
+pub(super) fn active(s: &State) -> bool {
+    // A menu popover (e.g. the 2 MODELS dropdown) sits over the console;
+    // only a dialog modal should hide it.
+    s.page == Page::Engine
+        && s.tab() == ServerTab::Console
+        && s.modal.as_deref().is_none_or(|m| super::shell::is_menu(m))
 }
 
 /// The engine's console URL for the state, when the engine is running.

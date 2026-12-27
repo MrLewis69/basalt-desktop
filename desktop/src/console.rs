@@ -20,13 +20,19 @@ pub fn console_url(server: &serde_json::Value) -> Option<String> {
     Some(format!("http://{host}:{}/", web_port.unwrap_or(port)))
 }
 
-/// The port from a `--web-port N` argument, when present.
+/// The port from a `--web-port N` argument, when present. The Manager reports
+/// `command` as an argv array (`Vec<String>`), not a string, so both forms
+/// are accepted.
 fn web_port_from_command(command: &serde_json::Value) -> Option<u64> {
-    let command = command.as_str()?;
-    let mut args = command.split_whitespace();
-    while let Some(arg) = args.next() {
-        if arg == "--web-port" {
-            return args.next().and_then(|v| v.parse().ok());
+    let args: Vec<&str> = match command {
+        serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
+        serde_json::Value::String(s) => s.split_whitespace().collect(),
+        _ => return None,
+    };
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if *arg == "--web-port" {
+            return it.next().and_then(|v| v.parse().ok());
         }
         if let Some(value) = arg.strip_prefix("--web-port=") {
             return value.parse().ok();
@@ -83,7 +89,7 @@ pub fn builder(origin: &str, url: &str) -> wry::WebViewBuilder<'static> {
     let url = url.to_owned();
     wry::WebViewBuilder::new()
         .with_url(url)
-        .with_devtools(!cfg!(debug_assertions))
+        .with_devtools(cfg!(debug_assertions))
         .with_autoplay(false)
         .with_back_forward_navigation_gestures(false)
         .with_navigation_handler(move |target| allowed(&target, &origin))
@@ -110,11 +116,13 @@ mod tests {
 
     #[test]
     fn web_port_splits_the_console_from_the_api() {
-        let server = json!({"state": "running", "port": 8080, "command": "basalt serve --web-port 9090"});
+        let server = json!({"state": "running", "port": 8080, "command": ["serve", "--web-port", "9090"]});
         assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:9090/"));
-        let server = json!({"state": "running", "port": 8080, "command": "basalt serve --web-port=9091 --gpu 0"});
+        let server = json!({"state": "running", "port": 8080, "command": ["serve", "--web-port=9091", "--gpu", "0"]});
         assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:9091/"));
-        let server = json!({"state": "running", "port": 8080, "command": "basalt serve --gpu 0"});
+        let server = json!({"state": "running", "port": 8080, "command": ["serve", "--gpu", "0"]});
+        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:8080/"));
+        let server = json!({"state": "running", "port": 8080, "command": ["serve"]});
         assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:8080/"));
     }
 

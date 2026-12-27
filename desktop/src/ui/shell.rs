@@ -327,7 +327,7 @@ impl Desktop {
 }
 
 /// Menus lie on the window; every other modal is a dialog over all of it.
-pub(super) fn is_menu(mode: &str) -> bool {
+pub(crate) fn is_menu(mode: &str) -> bool {
     matches!(
         mode,
         "mode"

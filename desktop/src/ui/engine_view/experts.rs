@@ -29,9 +29,10 @@ fn numbers(v: &V) -> Vec<f32> {
     list(v).iter().map(|n| number(n) as f32).collect()
 }
 
-/// The engine has a map of its experts to show: false for a dense model, and before a model is loaded.
+/// The engine has a map of its experts to show, or of its weights for a dense model: false before a model is loaded.
 pub(super) fn has_map(f: &V) -> bool {
-    f["experts_map"]["kind"] == "experts" && !list(&f["experts_map"]["tier"]).is_empty()
+    matches!(text(&f["experts_map"]["kind"]), "experts" | "weights")
+        && !list(&f["experts_map"]["tier"]).is_empty()
 }
 
 /// The grid with the largest cells that holds `n` in the space: its columns and the width of a cell.
@@ -151,7 +152,9 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
         }
     }
     let each = (number(&m["total"]) / tier.len().max(1) as f64).round();
-    if each > 1. {
+    if m["kind"] == "weights" {
+        key = key.child(div().flex_1()).child(label(format!("{} slices", grouped(tier.len() as f64)), 12., DIM).truncate());
+    } else if each > 1. {
         key = key.child(div().flex_1()).child(label(format!("{each} experts a cell"), 12., DIM).truncate());
     }
     let cells = canvas(
@@ -286,9 +289,10 @@ mod tests {
         assert_eq!(describe(2, 0.), "RAM");
     }
     #[test]
-    fn only_a_model_with_experts_has_a_map() {
+    fn a_model_with_experts_or_weights_has_a_map() {
         assert!(has_map(&json!({"experts_map": {"kind": "experts", "tier": [0, 1]}})));
-        assert!(!has_map(&json!({"experts_map": {"kind": "weights", "tier": [0, 1]}})));
+        assert!(has_map(&json!({"experts_map": {"kind": "weights", "tier": [0, 1]}})));
+        assert!(!has_map(&json!({"experts_map": {"kind": "experts", "tier": []}})));
         assert!(!has_map(&json!({"experts_map": null})));
     }
 }
