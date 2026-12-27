@@ -299,6 +299,18 @@ impl State {
                     }
                     self.frame = V::Null;
                     self.history = Default::default();
+                    // A server transition can wipe the frame while the engine
+                    // keeps running; re-fetch the last state so the Overview
+                    // and model rows do not sit stale until the next change.
+                    if v["state"] == "running" {
+                        self.get("/m/v1/state", |s, v| {
+                            if s.server["state"] == "running" && v.is_object() {
+                                s.frame = v;
+                                s.history.record(&s.frame, chrono::Local::now().timestamp());
+                                s.sync_engine_models();
+                            }
+                        });
+                    }
                 }
                 if changed || (self.plans.waiting_frame && v["state"] != "running") {
                     self.plans.waiting_frame = v["state"] == "running";
@@ -789,6 +801,33 @@ mod tests {
         assert_eq!(s.start_page(), Page::Engine);
         s.server = json!({"state":"running"});
         assert_eq!(s.start_page(), Page::Chat);
+    }
+    #[test]
+    fn duplicate_running_server_events_preserve_the_frame() {
+        // A duplicate `server` event (same state and pid) must not wipe the
+        // engine frame: `model_action_available` reads `frame["models"]`, and
+        // clearing it makes the Unload confirmation disappear after some time.
+        let mut s = State::default();
+        s.server = json!({"state": "running", "port": 8080, "pid": 7});
+        s.frame = json!({"models": [{"id": "m", "status": {"value": "loaded"}}]});
+        s.stream(&json!({"type": "server", "state": "running", "pid": 7}));
+        assert!(s.frame.is_object(), "duplicate running event cleared the frame");
+        assert_eq!(s.server["state"], "running");
+        assert_eq!(s.server["port"], 8080);
+        // A pid change is a real transition and does clear the frame.
+        s.stream(&json!({"type": "server", "state": "running", "pid": 8}));
+        assert!(s.frame.is_null(), "pid change should clear the frame");
+    }
+    #[test]
+    fn server_transition_refetches_the_last_state() {
+        let mut s = State::default();
+        s.server = json!({"state": "running", "port": 8080, "pid": 7});
+        s.frame = json!({"models": [{"id": "m", "status": {"value": "loaded"}}]});
+        s.stream(&json!({"type": "server", "state": "running", "pid": 8}));
+        assert!(s.frame.is_null());
+        let req = s.outbox.iter().rev().find(|q| q["args"][1] == "/m/v1/state").unwrap().clone();
+        s.receive(json!({"id": req["id"], "reply": {"ok": true, "value": {"models": [{"id": "m", "status": {"value": "unloaded"}}]}}}));
+        assert_eq!(s.frame["models"][0]["status"]["value"], "unloaded");
     }
     #[test]
     fn server_events_keep_the_fields_they_do_not_carry() {
