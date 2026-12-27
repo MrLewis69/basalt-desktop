@@ -105,6 +105,53 @@ impl Glow {
     }
 }
 
+/// The forward-pass sweep over a dense model's weights, like the web view: a row lights whole as the pass
+/// moves through the layers, wider during prefill, slower where most of a row lives off the card. `pos` is
+/// the row being read.
+#[derive(Default)]
+struct Sweep {
+    pos: f32,
+    heat: Vec<f32>,
+    last: Option<Instant>,
+}
+thread_local!(static SWEEP: RefCell<Sweep> = RefCell::default());
+impl Sweep {
+    fn cooling(&self) -> bool {
+        self.heat.iter().any(|v| *v > 0.01)
+    }
+    /// Advance `dt` seconds and return the heat of every cell.
+    fn step(&mut self, columns: usize, tier: &[usize], on: bool, prefill: bool, tps: f32, dt: f32) -> Vec<f32> {
+        if self.heat.len() != tier.len() {
+            self.heat = vec![0.; tier.len()];
+        }
+        let rows = tier.len().div_ceil(columns.max(1));
+        let period = (3.4 - 0.5 * ((tps.max(1.) / 25.).log2())).clamp(1.6, 3.4);
+        let slow = |r: usize| -> bool {
+            let row = &tier[r * columns..((r + 1) * columns).min(tier.len())];
+            row.iter().filter(|&&t| t >= 2).count() * 2 > columns
+        };
+        if on && dt > 0. {
+            let row0 = (self.pos as usize) % rows.max(1);
+            self.pos += dt * rows as f32 / period * if slow(row0) { 0.3 } else { 1. };
+            if self.pos >= rows as f32 {
+                self.pos -= rows as f32;
+            }
+        }
+        let row = (self.pos as usize) % rows.max(1);
+        let band = if prefill { 3 } else { 1 };
+        let down = 1. - (-dt / (period / rows as f32 * 3.2)).exp();
+        for (i, h) in self.heat.iter_mut().enumerate() {
+            let mut d = row as isize - (i / columns.max(1)) as isize;
+            if d < 0 {
+                d += rows as isize;
+            }
+            let t = if on && (d as usize) < band { 1. } else { 0. };
+            *h = if t > *h { t } else { *h + (t - *h) * down };
+        }
+        self.heat.clone()
+    }
+}
+
 fn hexagon(path: &mut PathBuilder, at: Point<Pixels>, radius: f32) {
     for k in 0..6 {
         let a = std::f32::consts::FRAC_PI_3 * k as f32 - std::f32::consts::FRAC_PI_2;
@@ -143,8 +190,19 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
     let tier: Vec<usize> = list(&m["tier"]).iter().map(|t| number(t) as usize).collect();
     let (recent, mut routed) = (numbers(&m["recent"]), numbers(&m["routed"]));
     routed.resize(tier.len(), 0.);
+    // a dense model has no routed lookups: the weights sweep follows the slots instead, like the web view
+    let dense = text(&m["kind"]) == "weights";
+    let slots = list(&s.frame["slots"]);
+    let on = slots.iter().any(|slot| slot["is_processing"] == true);
+    let prefill = slots.iter().any(|slot| slot["is_processing"] == true && text(&slot["state"]) == "prefill");
+    let tps = number(&s.frame["live"]["tok_s"]) as f32;
     let still = steps::reduce_motion();
-    let moving = !still && (routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling));
+    let moving = !still
+        && if dense {
+            on || SWEEP.with_borrow(Sweep::cooling)
+        } else {
+            routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
+        };
     let mut key = row().h(px(KEY)).items_end().gap(px(14.));
     for (i, (color, place)) in TIERS.into_iter().enumerate() {
         if tier.contains(&i) {
@@ -177,30 +235,52 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
             let usual = sorted.get(sorted.len() / 2).copied().filter(|v| *v > 0.).unwrap_or(1.);
             let (mut stone, mut halo, mut fire, mut core) =
                 (Cells::default(), Cells::default(), Cells::default(), Cells::default());
-            GLOW.with_borrow_mut(|glow| {
-                let now = Instant::now();
-                let dt = glow.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
-                glow.step(&routed, dt, still);
+            if dense {
+                let heat = SWEEP.with_borrow_mut(|sweep| {
+                    let now = Instant::now();
+                    let dt = sweep.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
+                    sweep.step(columns, &tier, on, prefill, tps, dt)
+                });
                 for (i, &t) in tier.iter().enumerate() {
                     let at = place(i);
                     let used = recent.get(i).copied().unwrap_or(0.);
                     stone.add(TIERS[t.min(3)].0, 0.14 + 0.26 * (1. - (-used / usual / 6.).exp()), at, radius);
-                    let (heat, spark) = (glow.heat[i], glow.spark[i]);
-                    let lit = heat.max(spark * 0.9);
-                    if lit < 0.04 {
+                    let heat = heat[i];
+                    if heat < 0.04 {
                         continue;
                     }
-                    // a few steps of color, so that cells still share paths
-                    let color = ember(0.3 + 0.56 * ((heat + spark * 0.45).min(1.) * 12.).round() / 12.);
-                    fire.add(color, lit * 1.15, at, radius * 0.96);
-                    if lit > 0.5 {
-                        halo.add(color, (lit - 0.5) * 0.3, at, radius * 2.);
-                    }
-                    if spark > 0.3 {
-                        core.add(ember(0.9), (spark - 0.3) * 0.8, at, radius * 0.5);
+                    let color = ember(0.3 + 0.5 * heat);
+                    fire.add(color, heat * 1.05, at, radius * 0.96);
+                    if heat > 0.6 {
+                        halo.add(ember(0.86), (heat - 0.6) * 0.5, at, radius * 0.96);
                     }
                 }
-            });
+            } else {
+                GLOW.with_borrow_mut(|glow| {
+                    let now = Instant::now();
+                    let dt = glow.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
+                    glow.step(&routed, dt, still);
+                    for (i, &t) in tier.iter().enumerate() {
+                        let at = place(i);
+                        let used = recent.get(i).copied().unwrap_or(0.);
+                        stone.add(TIERS[t.min(3)].0, 0.14 + 0.26 * (1. - (-used / usual / 6.).exp()), at, radius);
+                        let (heat, spark) = (glow.heat[i], glow.spark[i]);
+                        let lit = heat.max(spark * 0.9);
+                        if lit < 0.04 {
+                            continue;
+                        }
+                        // a few steps of color, so that cells still share paths
+                        let color = ember(0.3 + 0.56 * ((heat + spark * 0.45).min(1.) * 12.).round() / 12.);
+                        fire.add(color, lit * 1.15, at, radius * 0.96);
+                        if lit > 0.5 {
+                            halo.add(color, (lit - 0.5) * 0.3, at, radius * 2.);
+                        }
+                        if spark > 0.3 {
+                            core.add(ember(0.9), (spark - 0.3) * 0.8, at, radius * 0.5);
+                        }
+                    }
+                });
+            }
             for layer in [stone, halo, fire, core] {
                 layer.paint(w);
             }
