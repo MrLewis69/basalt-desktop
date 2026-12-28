@@ -8,11 +8,9 @@
 //! the foreground executor); the actual `build_as_child` runs from that task,
 //! where no borrow is held and the pump is safe.
 
-use std::num::NonZeroIsize;
 use gpui::Window;
-use wry::raw_window_handle::{
-    HandleError, HasWindowHandle, RawWindowHandle, WindowHandle, Win32WindowHandle,
-};
+use std::num::NonZeroIsize;
+use wry::raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 
 /// A `HasWindowHandle` around a raw HWND, so a webview can be parented to the
 /// GPUI window from a context that holds no GPUI borrow.
@@ -23,9 +21,7 @@ impl HasWindowHandle for HwndParent {
         // SAFETY: the HWND belongs to the live GPUI window on this thread.
         // Callers check `hwnd_alive` before building, and the build task runs
         // on the main thread while the window exists.
-        Ok(unsafe {
-            WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(self.0)))
-        })
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(Win32WindowHandle::new(self.0))) })
     }
 }
 

@@ -1006,9 +1006,11 @@ mod tests {
         // A duplicate `server` event (same state and pid) must not wipe the
         // engine frame: `model_action_available` reads `frame["models"]`, and
         // clearing it makes the Unload confirmation disappear after some time.
-        let mut s = State::default();
-        s.server = json!({"state": "running", "port": 8080, "pid": 7});
-        s.frame = json!({"models": [{"id": "m", "status": {"value": "loaded"}}]});
+        let mut s = State {
+            server: json!({"state": "running", "port": 8080, "pid": 7}),
+            frame: json!({"models": [{"id": "m", "status": {"value": "loaded"}}]}),
+            ..Default::default()
+        };
         s.stream(&json!({"type": "server", "state": "running", "pid": 7}));
         assert!(s.frame.is_object(), "duplicate running event cleared the frame");
         assert_eq!(s.server["state"], "running");
@@ -1019,9 +1021,11 @@ mod tests {
     }
     #[test]
     fn server_transition_refetches_the_last_state() {
-        let mut s = State::default();
-        s.server = json!({"state": "running", "port": 8080, "pid": 7});
-        s.frame = json!({"models": [{"id": "m", "status": {"value": "loaded"}}]});
+        let mut s = State {
+            server: json!({"state": "running", "port": 8080, "pid": 7}),
+            frame: json!({"models": [{"id": "m", "status": {"value": "loaded"}}]}),
+            ..Default::default()
+        };
         s.stream(&json!({"type": "server", "state": "running", "pid": 8}));
         assert!(s.frame.is_null());
         let req = s.outbox.iter().rev().find(|q| q["args"][1] == "/m/v1/state").unwrap().clone();
@@ -1030,13 +1034,15 @@ mod tests {
     }
     #[test]
     fn server_transition_refetch_clears_a_wiped_loading_model() {
-        let mut s = State::default();
-        s.config = json!({"text": r#"{"models":[{"alias":"qwen4","model":"/m/Qwen4.basalt"},{"alias":"qwen3","model":"/m/Qwen3.basalt"}]}"#});
-        s.server = json!({"state": "running", "port": 8080, "pid": 7});
-        s.frame = json!({"models": [
-            {"id": "qwen4", "status": {"value": "loaded"}},
-            {"id": "qwen3", "status": {"value": "unloaded"}}
-        ]});
+        let mut s = State {
+            config: json!({"text": r#"{"models":[{"alias":"qwen4","model":"/m/Qwen4.basalt"},{"alias":"qwen3","model":"/m/Qwen3.basalt"}]}"#}),
+            server: json!({"state": "running", "port": 8080, "pid": 7}),
+            frame: json!({"models": [
+                {"id": "qwen4", "status": {"value": "loaded"}},
+                {"id": "qwen3", "status": {"value": "unloaded"}}
+            ]}),
+            ..Default::default()
+        };
         s.load_model("qwen3");
         assert_eq!(s.loading_model(), "qwen3");
         // A pid change wipes the frame; the re-fetch restores it with qwen3 loaded.

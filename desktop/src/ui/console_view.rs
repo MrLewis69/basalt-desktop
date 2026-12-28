@@ -33,9 +33,7 @@ pub type Slot = Rc<RefCell<Console>>;
 pub(super) fn active(s: &State) -> bool {
     // A menu popover (e.g. the 2 MODELS dropdown) sits over the console;
     // only a dialog modal should hide it.
-    s.page == Page::Engine
-        && s.tab() == ServerTab::Console
-        && s.modal.as_deref().is_none_or(|m| super::shell::is_menu(m))
+    s.page == Page::Engine && s.tab() == ServerTab::Console && s.modal.as_deref().is_none_or(super::shell::is_menu)
 }
 
 /// The engine's console URL for the state, when the engine is running on the
@@ -108,7 +106,7 @@ impl Desktop {
             // A menu popover (e.g. the 2 MODELS dropdown) is GPUI-drawn and would
             // sit behind the native webview child window; hide the webview while
             // one is open so the menu shows over the console.
-            let menu_hidden = s.modal.as_deref().is_some_and(|m| super::shell::is_menu(m));
+            let menu_hidden = s.modal.as_deref().is_some_and(super::shell::is_menu);
             div().flex_1().min_h_0().w_full().child(
                 canvas(
                     |_, _, _| (),
@@ -182,48 +180,47 @@ impl Desktop {
                                 let slot_task = slot.clone();
                                 // Detach: dropping the Task handle would cancel the
                                 // future; detach runs it to completion on the main thread.
-                                app.foreground_executor().spawn(async move {
-                                    if !super::webview_build::hwnd_alive(hwnd) {
-                                        // The window went away while the build was queued.
-                                        if let Ok(mut state) = slot_task.try_borrow_mut() {
-                                            state.building = false;
+                                app.foreground_executor()
+                                    .spawn(async move {
+                                        if !super::webview_build::hwnd_alive(hwnd) {
+                                            // The window went away while the build was queued.
+                                            if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                                state.building = false;
+                                            }
+                                            return;
                                         }
-                                        return;
-                                    }
-                                    match basalt_desktop::console::builder(&origin, &url)
-                                        .with_bounds(rect(bounds))
-                                        .build_as_child(&super::webview_build::HwndParent(hwnd))
-                                    {
-                                        Ok(view) => {
-                                            // Keep the view only while the pane still shows it on a
-                                            // local machine; the console is gated to local.
-                                            let keep = weak_build
-                                                .update(&mut cx_async, |ui, _| {
-                                                    active(&ui.s) && ui.s.machine["kind"] == "local"
-                                                })
-                                                .unwrap_or(false);
-                                            if keep {
-                                                if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                        match basalt_desktop::console::builder(&origin, &url)
+                                            .with_bounds(rect(bounds))
+                                            .build_as_child(&super::webview_build::HwndParent(hwnd))
+                                        {
+                                            Ok(view) => {
+                                                // Keep the view only while the pane still shows it on a
+                                                // local machine; the console is gated to local.
+                                                let keep = weak_build
+                                                    .update(&mut cx_async, |ui, _| {
+                                                        active(&ui.s) && ui.s.machine["kind"] == "local"
+                                                    })
+                                                    .unwrap_or(false);
+                                                if keep && let Ok(mut state) = slot_task.try_borrow_mut() {
                                                     state.key = Some(url);
                                                     state.view = Some(view);
                                                     state.building = false;
                                                 }
+                                                // Otherwise the pane went inactive mid-build; drop the view.
                                             }
-                                            // Otherwise the pane went inactive mid-build; drop the view.
-                                        }
-                                        Err(e) => {
-                                            if let Ok(mut state) = slot_task.try_borrow_mut() {
-                                                state.building = false;
+                                            Err(e) => {
+                                                if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                                    state.building = false;
+                                                }
+                                                let _ = weak_build.update_in(&mut cx_async, |ui, w, cx| {
+                                                    ui.s.error = format!("Unable to open the engine console. {e}");
+                                                    ui.sync(w, cx);
+                                                });
                                             }
-                                            let _ = weak_build.update_in(&mut cx_async, |ui, w, cx| {
-                                                ui.s.error = format!("Unable to open the engine console. {e}");
-                                                ui.sync(w, cx);
-                                            });
                                         }
-                                    }
-                                    cx_async.refresh();
-                                })
-                                .detach();
+                                        cx_async.refresh();
+                                    })
+                                    .detach();
                             }
                         } else {
                             let taken = match slot.try_borrow_mut() {
@@ -240,13 +237,12 @@ impl Desktop {
                         // Keep the webview hidden while a menu popover sits over it,
                         // so the GPUI-drawn menu is not covered by the native child
                         // window. Toggle only when the desired visibility changes.
-                        if let Ok(mut state) = slot.try_borrow_mut() {
-                            if let Some(view) = &state.view {
-                                if state.hidden != menu_hidden {
-                                    let _ = view.set_visible(!menu_hidden);
-                                    state.hidden = menu_hidden;
-                                }
-                            }
+                        if let Ok(mut state) = slot.try_borrow_mut()
+                            && let Some(view) = &state.view
+                            && state.hidden != menu_hidden
+                        {
+                            let _ = view.set_visible(!menu_hidden);
+                            state.hidden = menu_hidden;
                         }
                     },
                 )

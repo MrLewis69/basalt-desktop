@@ -3,7 +3,9 @@
 mod ui;
 
 fn main() {
-    unsafe { std::env::set_var("RUST_BACKTRACE", "1"); }
+    unsafe {
+        std::env::set_var("RUST_BACKTRACE", "1");
+    }
     std::panic::set_hook(Box::new(|info| {
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
         let message = format!("{info}\nlocation: {location}\nbacktrace:\n{:?}", std::backtrace::Backtrace::capture());

@@ -31,8 +31,7 @@ fn numbers(v: &V) -> Vec<f32> {
 
 /// The engine has a map of its experts to show, or of its weights for a dense model: false before a model is loaded.
 pub(super) fn has_map(f: &V) -> bool {
-    matches!(text(&f["experts_map"]["kind"]), "experts" | "weights")
-        && !list(&f["experts_map"]["tier"]).is_empty()
+    matches!(text(&f["experts_map"]["kind"]), "experts" | "weights") && !list(&f["experts_map"]["tier"]).is_empty()
 }
 
 /// The grid with the largest cells that holds `n` in the space: its columns and the width of a cell.
@@ -203,7 +202,10 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
         } else {
             // prefill has no routed lookups yet: the sweep (and its cooling) keeps
             // the map moving, the way the dense branch does for a slot that is on.
-            prefill || SWEEP.with_borrow(Sweep::cooling) || routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
+            prefill
+                || SWEEP.with_borrow(Sweep::cooling)
+                || routed.iter().any(|r| *r > 0.)
+                || GLOW.with_borrow(Glow::cooling)
         };
     let mut key = row().h(px(KEY)).items_end().gap(px(14.));
     for (i, (color, place)) in TIERS.into_iter().enumerate() {
@@ -213,7 +215,9 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
     }
     let each = (number(&m["total"]) / tier.len().max(1) as f64).round();
     if m["kind"] == "weights" {
-        key = key.child(div().flex_1()).child(label(format!("{} slices", grouped(tier.len() as f64)), 12., DIM).truncate());
+        key = key
+            .child(div().flex_1())
+            .child(label(format!("{} slices", grouped(tier.len() as f64)), 12., DIM).truncate());
     } else if each > 1. {
         key = key.child(div().flex_1()).child(label(format!("{each} experts a cell"), 12., DIM).truncate());
     }
