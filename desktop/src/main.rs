@@ -3,6 +3,15 @@
 mod ui;
 
 fn main() {
+    unsafe { std::env::set_var("RUST_BACKTRACE", "1"); }
+    std::panic::set_hook(Box::new(|info| {
+        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
+        let message = format!("{info}\nlocation: {location}\nbacktrace:\n{:?}", std::backtrace::Backtrace::capture());
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            let path = std::path::Path::new(&dir).join("BasaltDesktop").join("panic.log");
+            let _ = std::fs::write(path, message);
+        }
+    }));
     basalt_desktop::host::Updates::startup();
     // One Basalt per data folder: a second start brings the open window forward and ends.
     let _instance;

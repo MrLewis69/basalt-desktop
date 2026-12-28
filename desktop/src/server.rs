@@ -98,11 +98,12 @@ impl State {
         self.refresh_config();
     }
     pub fn server_op(&mut self, op: &str) {
-        self.server_op_for(op, None)
+        self.server_op_for(op, None);
     }
-    pub(crate) fn server_op_for(&mut self, op: &str, model: Option<&str>) {
+    pub(crate) fn server_op_for(&mut self, op: &str, model: Option<&str>) -> bool {
         if self.data("engine-busy") == true {
-            return;
+            self.notice = "The engine is busy. Wait for the current action to finish, then try again.".into();
+            return false;
         }
         let route = format!("/m/v1/server/{op}");
         let args = match (op, model) {
@@ -120,7 +121,7 @@ impl State {
             ("unload" | "wake" | "sleep", id) => json!(["POST",route,{"model":id.unwrap_or_else(|| self.model())}]),
             _ => {
                 self.error = "Unknown engine action.".into();
-                return;
+                return false;
             }
         };
         // a load started from the models list keeps its menu open to show the load
@@ -129,7 +130,7 @@ impl State {
         }
         self.cache.insert("engine-busy".into(), json!(true));
         let loading = if op == "load" { model.map(str::to_owned) } else { None };
-        self.request("manager:request", args, move |s, r| {
+        let sent = self.request("manager:request", args, move |s, r| {
             s.cache.remove("engine-busy");
             let power = s.cache.remove("engine-power");
             if r.is_err() {
@@ -156,6 +157,13 @@ impl State {
                 s.drive_model();
             });
         });
+        if sent == 0 {
+            // the request was refused before it was sent: do not leave the engine marked busy
+            self.cache.remove("engine-busy");
+            self.cache.remove("engine-power");
+            return false;
+        }
+        true
     }
     pub fn switch_version(&mut self, tag: &str) {
         if self.switching() {

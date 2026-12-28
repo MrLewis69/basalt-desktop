@@ -135,17 +135,18 @@ impl State {
         self.ask_engine("start")
     }
     pub fn ask_engine(&mut self, op: &str) {
-        self.ask_engine_for(op, None)
+        self.ask_engine_for(op, None);
     }
-    pub fn ask_engine_for(&mut self, op: &str, id: Option<&str>) {
+    pub fn ask_engine_for(&mut self, op: &str, id: Option<&str>) -> bool {
         if self.data("engine-busy") == true || self.switching() {
-            return;
+            self.notice = "The engine is busy. Wait for the current action to finish, then try again.".into();
+            return false;
         }
         if let Some(id) = id
             && !self.model_action_available(op, id)
         {
             self.notice = "The model changed. Check its current state before continuing.".into();
-            return;
+            return false;
         }
         if op == "start"
             && id.is_none()
@@ -153,7 +154,7 @@ impl State {
             && let Some(alias) = self.chosen_model().map(str::to_owned)
         {
             self.start_model(&alias, "");
-            return;
+            return true;
         }
         if matches!(op, "stop" | "sleep" | "unload") {
             self.cache.insert(
@@ -163,9 +164,9 @@ impl State {
                 }),
             );
             self.modal = Some("engine-confirm".into());
-        } else {
-            self.server_op_for(op, id)
+            return true;
         }
+        self.server_op_for(op, id)
     }
     pub(crate) fn model_action_available(&self, op: &str, id: &str) -> bool {
         self.server["state"] == "running"
@@ -200,8 +201,8 @@ impl State {
         }
         if op == "restart" {
             self.restart_for_model();
-        } else {
-            self.server_op_for(op, id);
+        } else if !self.server_op_for(op, id) {
+            self.notice = "The engine is busy. Wait for the current action to finish, then try again.".into();
         }
     }
     pub fn switching(&self) -> bool {
