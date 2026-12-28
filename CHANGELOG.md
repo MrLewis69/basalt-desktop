@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Windows release build script (`scripts/build-windows.ps1`) with version detection, helper staging, and output verification
+- macOS release build script (`scripts/build-macos.sh`) with version detection, helper staging, and output verification; works from a git checkout or source archive
 - Console tab in Engine page embedding the engine's web console via wry (WebView2 on Windows, WKWebView on macOS)
 - MoE prefill animation in experts map (cosmetic only — simulates rotating layer/expert patterns)
 - Dense weights sweep animation
