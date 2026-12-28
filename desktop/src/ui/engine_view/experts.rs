@@ -201,7 +201,9 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
         && if dense {
             on || SWEEP.with_borrow(Sweep::cooling)
         } else {
-            routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
+            // prefill has no routed lookups yet: the sweep (and its cooling) keeps
+            // the map moving, the way the dense branch does for a slot that is on.
+            prefill || SWEEP.with_borrow(Sweep::cooling) || routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
         };
     let mut key = row().h(px(KEY)).items_end().gap(px(14.));
     for (i, (color, place)) in TIERS.into_iter().enumerate() {
@@ -256,6 +258,17 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                     }
                 }
             } else {
+                // The engine's routed lookups arrive per decode window, so prefill
+                // would otherwise leave the map static. Run the same forward-pass
+                // sweep the dense map uses, prefill-only (wider band), and fold its
+                // heat into the glow so decode keeps its routed-driven animation.
+                // SWEEP is shared with the dense branch above; a model is one kind
+                // or the other, so only one of them ever steps it.
+                let sweep = SWEEP.with_borrow_mut(|sweep| {
+                    let now = Instant::now();
+                    let dt = sweep.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
+                    sweep.step(columns, &tier, prefill, prefill, tps, dt)
+                });
                 GLOW.with_borrow_mut(|glow| {
                     let now = Instant::now();
                     let dt = glow.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
@@ -264,7 +277,8 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                         let at = place(i);
                         let used = recent.get(i).copied().unwrap_or(0.);
                         stone.add(TIERS[t.min(3)].0, 0.14 + 0.26 * (1. - (-used / usual / 6.).exp()), at, radius);
-                        let (heat, spark) = (glow.heat[i], glow.spark[i]);
+                        let heat = glow.heat[i].max(sweep.get(i).copied().unwrap_or(0.));
+                        let spark = glow.spark[i];
                         let lit = heat.max(spark * 0.9);
                         if lit < 0.04 {
                             continue;

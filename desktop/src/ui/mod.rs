@@ -48,6 +48,8 @@ mod steps;
 mod streaming;
 mod transcript;
 mod uninstall_view;
+#[cfg(target_os = "windows")]
+mod webview_build;
 mod welcome;
 mod wrapped;
 mod writing_view;

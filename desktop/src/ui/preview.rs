@@ -8,6 +8,9 @@ use wry::{
 pub struct Preview {
     view: Option<WebView>,
     key: Option<u64>,
+    /// A build is in progress: a re-entrant paint must not build a second
+    /// view, and the caller must not hold a borrow across the build.
+    building: bool,
 }
 pub type Slot = Rc<RefCell<Preview>>;
 fn active(s: &State) -> bool {
@@ -47,29 +50,65 @@ impl Desktop {
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, app| {
-                    let mut state = slot.borrow_mut();
-                    let result = if let Some(body) = body {
-                        state.view = None;
-                        basalt_desktop::web_preview::builder(&body)
+                    // Take short borrows only: build_as_child and set_bounds can
+                    // trigger a re-entrant paint of this canvas, and holding a
+                    // borrow across either would panic. Take the view out for
+                    // set_bounds, and guard builds with `building` so a
+                    // re-entrant paint does not build a second view.
+                    if let Some(body) = body {
+                        if let Ok(mut state) = slot.try_borrow_mut() {
+                            if state.building {
+                                return;
+                            }
+                            state.view = None;
+                            state.building = true;
+                        } else {
+                            return;
+                        }
+                        match basalt_desktop::web_preview::builder(&body)
                             .with_bounds(rect(bounds))
                             .build_as_child(window)
-                            .map(|view| {
-                                state.key = Some(key);
-                                state.view = Some(view);
-                            })
-                    } else if let Some(view) = &state.view {
-                        view.set_bounds(rect(bounds))
+                        {
+                            Ok(view) => {
+                                if let Ok(mut state) = slot.try_borrow_mut() {
+                                    state.key = Some(key);
+                                    state.view = Some(view);
+                                    state.building = false;
+                                }
+                            }
+                            Err(e) => {
+                                if let Ok(mut state) = slot.try_borrow_mut() {
+                                    state.building = false;
+                                }
+                                window.defer(app, move |w, app| {
+                                    let _ = weak.update(app, |ui, cx| {
+                                        ui.s.error = format!("Unable to open the HTML preview. {e}");
+                                        ui.s.cache.insert("view-source".into(), json!(true));
+                                        ui.sync(w, cx);
+                                    });
+                                });
+                            }
+                        }
                     } else {
-                        return;
-                    };
-                    if let Err(e) = result {
-                        window.defer(app, move |w, app| {
-                            let _ = weak.update(app, |ui, cx| {
-                                ui.s.error = format!("Unable to open the HTML preview. {e}");
-                                ui.s.cache.insert("view-source".into(), json!(true));
-                                ui.sync(w, cx);
-                            });
-                        });
+                        let taken = match slot.try_borrow_mut() {
+                            Ok(mut state) => state.view.take(),
+                            Err(_) => None,
+                        };
+                        if let Some(view) = taken {
+                            let result = view.set_bounds(rect(bounds));
+                            if let Ok(mut state) = slot.try_borrow_mut() {
+                                state.view = Some(view);
+                            }
+                            if let Err(e) = result {
+                                window.defer(app, move |w, app| {
+                                    let _ = weak.update(app, |ui, cx| {
+                                        ui.s.error = format!("Unable to open the HTML preview. {e}");
+                                        ui.s.cache.insert("view-source".into(), json!(true));
+                                        ui.sync(w, cx);
+                                    });
+                                });
+                            }
+                        }
                     }
                 },
             )
