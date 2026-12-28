@@ -38,11 +38,18 @@ pub(super) fn active(s: &State) -> bool {
         && s.modal.as_deref().is_none_or(|m| super::shell::is_menu(m))
 }
 
-/// The engine's console URL for the state, when the engine is running.
+/// The engine's console URL for the state, when the engine is running on the
+/// local machine. The URL is built on 127.0.0.1, which is only correct for the
+/// local machine; a remote Manager's engine runs elsewhere, so the URL is
+/// gated to local until remote access can go through the Manager.
 pub fn url(s: &State) -> Option<String> {
+    if s.machine["kind"] != "local" {
+        return None;
+    }
     basalt_desktop::console::console_url(&s.server)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn rect(bounds: Bounds<Pixels>) -> Rect {
     Rect {
         position: LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
@@ -52,8 +59,9 @@ fn rect(bounds: Bounds<Pixels>) -> Rect {
 
 impl Desktop {
     /// Drop the webview when the pane is not shown, so the runtime is not leaked.
+    /// A remote machine also drops it: the console is gated to local.
     pub fn reconcile_console(&self) {
-        if !active(&self.s) {
+        if !active(&self.s) || self.s.machine["kind"] != "local" {
             *self.console.borrow_mut() = Console::default();
         }
     }
@@ -66,11 +74,17 @@ impl Desktop {
             return label("Preparing console…", 14., shell::SOFT).flex_1();
         }
         let Some(url) = url(s) else {
-            // Engine not running: a placeholder that points at the Engine page.
-            let message = match s.server["state"].as_str() {
-                Some("starting") => "Starting the engine…",
-                Some("failed") => "The engine failed to start. Check the Engine page.",
-                _ => "The engine is not running. Start it on the Engine page.",
+            // No console URL. Either a remote machine — the console is gated to
+            // local until remote access can go through the Manager — or the
+            // engine is not running.
+            let message = if s.machine["kind"] != "local" {
+                "The embedded console is only available on the local machine."
+            } else {
+                match s.server["state"].as_str() {
+                    Some("starting") => "Starting the engine…",
+                    Some("failed") => "The engine failed to start. Check the Engine page.",
+                    _ => "The engine is not running. Start it on the Engine page.",
+                }
             };
             return div()
                 .flex_1()
@@ -181,9 +195,12 @@ impl Desktop {
                                         .build_as_child(&super::webview_build::HwndParent(hwnd))
                                     {
                                         Ok(view) => {
-                                            // Keep the view only while the pane still shows it.
+                                            // Keep the view only while the pane still shows it on a
+                                            // local machine; the console is gated to local.
                                             let keep = weak_build
-                                                .update(&mut cx_async, |ui, _| active(&ui.s))
+                                                .update(&mut cx_async, |ui, _| {
+                                                    active(&ui.s) && ui.s.machine["kind"] == "local"
+                                                })
                                                 .unwrap_or(false);
                                             if keep {
                                                 if let Ok(mut state) = slot_task.try_borrow_mut() {
@@ -236,5 +253,26 @@ impl Desktop {
                 .size_full(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url;
+    use basalt_desktop::state::State;
+    use serde_json::json;
+
+    #[test]
+    fn the_console_url_is_gated_to_the_local_machine() {
+        let mut s = State::default();
+        s.server = json!({"state": "running", "port": 8080});
+        s.machine = json!({"id": "here", "kind": "local"});
+        assert_eq!(url(&s).as_deref(), Some("http://127.0.0.1:8080/"));
+        // The same port on a remote machine: the 127.0.0.1 URL would point at
+        // this machine, not the remote engine, so the pane must gate.
+        s.machine = json!({"id": "spark", "kind": "ssh"});
+        assert_eq!(url(&s), None);
+        s.machine = json!({"id": "spark", "kind": "lan"});
+        assert_eq!(url(&s), None);
     }
 }
