@@ -17,6 +17,14 @@ pub struct Console {
     /// The URL the current view was loaded with; a change reloads it.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     key: Option<String>,
+    /// A build is in progress: a re-entrant paint must not build a second
+    /// view, and the caller must not hold a borrow across the build.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    building: bool,
+    /// The webview is hidden because a menu popover sits over it: a GPUI-drawn
+    /// menu would otherwise be covered by the native child window.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    hidden: bool,
 }
 pub type Slot = Rc<RefCell<Console>>;
 
@@ -83,36 +91,145 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let key = url.clone();
+            // A menu popover (e.g. the 2 MODELS dropdown) is GPUI-drawn and would
+            // sit behind the native webview child window; hide the webview while
+            // one is open so the menu shows over the console.
+            let menu_hidden = s.modal.as_deref().is_some_and(|m| super::shell::is_menu(m));
             div().flex_1().min_h_0().w_full().child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, app| {
-                        // Take short borrows only: build_as_child can trigger a re-entrant paint of
-                        // this canvas, and holding a borrow across it would panic.
-                        let needs_load = slot.borrow().key.as_ref() != Some(&key);
+                        // Take short borrows only: build_as_child and set_bounds can
+                        // trigger a re-entrant paint of this canvas, and holding a
+                        // borrow across either would panic. Take the view out for
+                        // set_bounds, and guard builds with `building` so a
+                        // re-entrant paint does not build a second view.
+                        let needs_load = match slot.try_borrow() {
+                            Ok(state) => !state.building && state.key.as_ref() != Some(&key),
+                            Err(_) => return,
+                        };
                         if needs_load {
-                            slot.borrow_mut().view = None;
-                            let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
-                            match basalt_desktop::console::builder(&origin, &key)
-                                .with_bounds(rect(bounds))
-                                .build_as_child(window)
+                            if let Ok(mut state) = slot.try_borrow_mut() {
+                                state.view = None;
+                                state.building = true;
+                            } else {
+                                return;
+                            }
+                            #[cfg(target_os = "macos")]
                             {
-                                Ok(view) => {
-                                    let mut state = slot.borrow_mut();
-                                    state.key = Some(key);
-                                    state.view = Some(view);
-                                }
-                                Err(e) => {
-                                    window.defer(app, move |w, app| {
-                                        let _ = weak.update(app, |ui, cx| {
-                                            ui.s.error = format!("Unable to open the engine console. {e}");
-                                            ui.sync(w, cx);
+                                let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
+                                match basalt_desktop::console::builder(&origin, &key)
+                                    .with_bounds(rect(bounds))
+                                    .build_as_child(window)
+                                {
+                                    Ok(view) => {
+                                        if let Ok(mut state) = slot.try_borrow_mut() {
+                                            state.key = Some(key);
+                                            state.view = Some(view);
+                                            state.building = false;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut state) = slot.try_borrow_mut() {
+                                            state.building = false;
+                                        }
+                                        window.defer(app, move |w, app| {
+                                            let _ = weak.update(app, |ui, cx| {
+                                                ui.s.error = format!("Unable to open the engine console. {e}");
+                                                ui.sync(w, cx);
+                                            });
                                         });
-                                    });
+                                    }
                                 }
                             }
-                        } else if let Some(view) = &slot.borrow().view {
-                            let _ = view.set_bounds(rect(bounds));
+                            #[cfg(target_os = "windows")]
+                            {
+                                // Build the webview from a foreground task, not inline:
+                                // wry's WebView2 creation blocks on a nested Win32 message
+                                // pump (webview2-com's wait_with_pump). Pumping inside a
+                                // frame draw re-enters the window procedure, and a queued
+                                // foreground task would dispatch through AsyncApp::update
+                                // while the frame loop still holds the App borrow — a
+                                // double borrow_mut panic. The task runs with no borrow
+                                // held, so the pump is safe there.
+                                let Some(hwnd) = super::webview_build::window_hwnd(window) else {
+                                    if let Ok(mut state) = slot.try_borrow_mut() {
+                                        state.building = false;
+                                    }
+                                    return;
+                                };
+                                let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
+                                let url = key.clone();
+                                let mut cx_async = app.to_async();
+                                let weak_build = weak.clone();
+                                // The paint closure still uses `slot` after the spawn
+                                // (to toggle visibility), so the task gets its own
+                                // reference instead of moving the closure's.
+                                let slot_task = slot.clone();
+                                // Detach: dropping the Task handle would cancel the
+                                // future; detach runs it to completion on the main thread.
+                                app.foreground_executor().spawn(async move {
+                                    if !super::webview_build::hwnd_alive(hwnd) {
+                                        // The window went away while the build was queued.
+                                        if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                            state.building = false;
+                                        }
+                                        return;
+                                    }
+                                    match basalt_desktop::console::builder(&origin, &url)
+                                        .with_bounds(rect(bounds))
+                                        .build_as_child(&super::webview_build::HwndParent(hwnd))
+                                    {
+                                        Ok(view) => {
+                                            // Keep the view only while the pane still shows it.
+                                            let keep = weak_build
+                                                .update(&mut cx_async, |ui, _| active(&ui.s))
+                                                .unwrap_or(false);
+                                            if keep {
+                                                if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                                    state.key = Some(url);
+                                                    state.view = Some(view);
+                                                    state.building = false;
+                                                }
+                                            }
+                                            // Otherwise the pane went inactive mid-build; drop the view.
+                                        }
+                                        Err(e) => {
+                                            if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                                state.building = false;
+                                            }
+                                            let _ = weak_build.update_in(&mut cx_async, |ui, w, cx| {
+                                                ui.s.error = format!("Unable to open the engine console. {e}");
+                                                ui.sync(w, cx);
+                                            });
+                                        }
+                                    }
+                                    cx_async.refresh();
+                                })
+                                .detach();
+                            }
+                        } else {
+                            let taken = match slot.try_borrow_mut() {
+                                Ok(mut state) => state.view.take(),
+                                Err(_) => None,
+                            };
+                            if let Some(view) = taken {
+                                let _ = view.set_bounds(rect(bounds));
+                                if let Ok(mut state) = slot.try_borrow_mut() {
+                                    state.view = Some(view);
+                                }
+                            }
+                        }
+                        // Keep the webview hidden while a menu popover sits over it,
+                        // so the GPUI-drawn menu is not covered by the native child
+                        // window. Toggle only when the desired visibility changes.
+                        if let Ok(mut state) = slot.try_borrow_mut() {
+                            if let Some(view) = &state.view {
+                                if state.hidden != menu_hidden {
+                                    let _ = view.set_visible(!menu_hidden);
+                                    state.hidden = menu_hidden;
+                                }
+                            }
                         }
                     },
                 )
