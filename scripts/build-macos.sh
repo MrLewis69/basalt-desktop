@@ -11,7 +11,14 @@
 # via rustup. For the full distributable (.app bundle + DMG), use
 # `cargo xtask dist` instead of this script.
 set -euo pipefail
-cd "$(git rev-parse --show-toplevel)"
+# Navigate to repo root. Prefer a git checkout; fall back to the script's own
+# location so it also works from a source archive (no .git present).
+if repo_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+  cd "$repo_root"
+else
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  cd "$(dirname "$script_dir")"
+fi
 
 PROFILE="release"
 SKIP_STAGE=0
