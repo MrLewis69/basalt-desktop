@@ -119,8 +119,10 @@ impl Sweep {
     fn cooling(&self) -> bool {
         self.heat.iter().any(|v| *v > 0.01)
     }
-    /// Advance `dt` seconds and return the heat of every cell.
-    fn step(&mut self, columns: usize, tier: &[usize], on: bool, prefill: bool, tps: f32, dt: f32) -> Vec<f32> {
+    /// Advance `dt` seconds and return the heat of every cell. A finite sweep (the MoE
+    /// prefill pass) makes a single trip and stops at the last row instead of wrapping,
+    /// then restarts from the top once it is off; the looping sweep is for dense decode.
+    fn step(&mut self, columns: usize, tier: &[usize], on: bool, prefill: bool, tps: f32, dt: f32, finite: bool) -> Vec<f32> {
         if self.heat.len() != tier.len() {
             self.heat = vec![0.; tier.len()];
         }
@@ -133,9 +135,15 @@ impl Sweep {
         if on && dt > 0. {
             let row0 = (self.pos as usize) % rows.max(1);
             self.pos += dt * rows as f32 / period * if slow(row0) { 0.3 } else { 1. };
-            if self.pos >= rows as f32 {
+            if finite {
+                if self.pos >= rows as f32 {
+                    self.pos = rows as f32 - 1e-3;
+                }
+            } else if self.pos >= rows as f32 {
                 self.pos -= rows as f32;
             }
+        } else if finite && !on {
+            self.pos = 0.;
         }
         let row = (self.pos as usize) % rows.max(1);
         let band = if prefill { 3 } else { 1 };
@@ -147,6 +155,140 @@ impl Sweep {
             }
             let t = if on && (d as usize) < band { 1. } else { 0. };
             *h = if t > *h { t } else { *h + (t - *h) * down };
+        }
+        self.heat.clone()
+    }
+}
+
+/// Simulated MoE prefill: the engine emits no routing while a prompt is read, so the map
+/// would sit static. Light a scattered set of experts — the way a real MoE prompt routes —
+/// and rotate the set as the read proceeds. Purely decorative: it simulates the look of
+/// MoE prefill, not the actual routing, which the desktop cannot see mid-prompt.
+#[derive(Default)]
+struct MoePrefill {
+    active: Vec<bool>,
+    heat: Vec<f32>,
+    phase: f32,
+    timer: f32,
+    kind: u8,
+    was_prefill: bool,
+    last: Option<Instant>,
+    seed: u32,
+}
+thread_local!(static MOE_PREFILL: RefCell<MoePrefill> = RefCell::default());
+
+impl MoePrefill {
+    fn chance(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (self.seed >> 8) as f32 / (1 << 24) as f32
+    }
+    fn cooling(&self) -> bool {
+        self.heat.iter().any(|v| *v > 0.01)
+    }
+    /// Choose which experts light up for this stretch of the read.
+    fn pick(&mut self, columns: usize, tier: &[usize]) {
+        let n = tier.len();
+        self.active = vec![false; n];
+        if n == 0 {
+            return;
+        }
+        let rows = n.div_ceil(columns.max(1));
+        self.kind = (self.chance() * 4.0) as u8;
+        match self.kind {
+            0 => {
+                // scattered: a random slice, like tokens landing on different routers
+                for i in 0..n {
+                    if self.chance() < 0.16 {
+                        self.active[i] = true;
+                    }
+                }
+            }
+            1 => {
+                // a few layers run hot: contiguous rows with most of their experts lit
+                let hot = 3 + (self.chance() * 3.0) as usize;
+                let start = (self.chance() * (rows.saturating_sub(hot)) as f32) as usize;
+                for r in start..(start + hot).min(rows) {
+                    for c in 0..columns {
+                        let i = r * columns + c;
+                        if i < n && self.chance() < 0.72 {
+                            self.active[i] = true;
+                        }
+                    }
+                }
+            }
+            2 => {
+                // the experts on the fast cards are likelier to be picked
+                for i in 0..n {
+                    let prob = match tier[i] {
+                        0 => 0.34,
+                        1 => 0.22,
+                        2 => 0.10,
+                        _ => 0.04,
+                    };
+                    if self.chance() < prob {
+                        self.active[i] = true;
+                    }
+                }
+            }
+            _ => {
+                // one expert stays hot across every layer
+                let col = (self.chance() * columns as f32) as usize % columns.max(1);
+                for r in 0..rows {
+                    let i = r * columns + col;
+                    if i < n {
+                        self.active[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    /// Advance `dt` seconds and return the heat of every cell. While a read runs, the lit
+    /// experts pulse (a per-cell phase offset keeps them from blinking in lockstep) and the
+    /// pattern rotates after a randomized pause; once the read ends the heat cools away.
+    fn step(&mut self, columns: usize, tier: &[usize], prefill: bool, rate: f32, dt: f32, still: bool) -> Vec<f32> {
+        let n = tier.len();
+        if self.heat.len() != n {
+            self.heat = vec![0.; n];
+            self.active = vec![false; n];
+        }
+        if n == 0 {
+            return self.heat.clone();
+        }
+        if prefill {
+            if !self.was_prefill || self.active.iter().all(|v| !*v) {
+                self.pick(columns, tier);
+                self.timer = 0.;
+            }
+            self.was_prefill = true;
+            if still {
+                // reduced motion: hold the lit set static, no pulsing or rotation
+                for i in 0..n {
+                    self.heat[i] = if self.active[i] { 0.7 } else { 0. };
+                }
+                return self.heat.clone();
+            }
+            self.timer += dt;
+            if self.timer > 1.6 + self.chance() * 1.6 {
+                self.pick(columns, tier);
+                self.timer = 0.;
+            }
+            let speed = (0.4 + (rate.max(25.) / 25.).log2() * 0.15).clamp(0.4, 1.1);
+            self.phase = (self.phase + dt * speed) % 1.0;
+            for i in 0..n {
+                if self.active[i] {
+                    let offset = (i as f32 * 0.618034).fract();
+                    let pulse = 0.55 + 0.45 * ((self.phase + offset) * std::f32::consts::TAU).sin();
+                    let tier_gain = 1.0 - (tier[i].min(3) as f32) * 0.16;
+                    self.heat[i] = pulse * tier_gain * 0.85;
+                } else {
+                    self.heat[i] *= (-dt / 0.2).exp();
+                }
+            }
+        } else {
+            self.was_prefill = false;
+            for h in self.heat.iter_mut() {
+                *h *= (-dt / 0.4).exp();
+            }
         }
         self.heat.clone()
     }
@@ -196,14 +338,17 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
     let on = slots.iter().any(|slot| slot["is_processing"] == true);
     let prefill = slots.iter().any(|slot| slot["is_processing"] == true && text(&slot["state"]) == "prefill");
     let tps = number(&s.frame["live"]["tok_s"]) as f32;
+    let prefill_rate = number(&s.frame["live"]["prefill_tok_s_mean"]) as f32;
+    // the simulated prefill pulses with the read's real throughput, not the decode rate
+    let rate = if prefill { prefill_rate.max(tps).max(1.) } else { tps.max(1.) };
     let still = steps::reduce_motion();
     let moving = !still
         && if dense {
             on || SWEEP.with_borrow(Sweep::cooling)
         } else {
-            // prefill has no routed lookups yet: the sweep (and its cooling) keeps
-            // the map moving, the way the dense branch does for a slot that is on.
-            prefill || SWEEP.with_borrow(Sweep::cooling) || routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
+            // prefill has no routed lookups: the simulated pattern (and its cooling)
+            // keeps the map moving, the way the dense branch does for a slot that is on.
+            prefill || MOE_PREFILL.with_borrow(MoePrefill::cooling) || routed.iter().any(|r| *r > 0.) || GLOW.with_borrow(Glow::cooling)
         };
     let mut key = row().h(px(KEY)).items_end().gap(px(14.));
     for (i, (color, place)) in TIERS.into_iter().enumerate() {
@@ -241,7 +386,7 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                 let heat = SWEEP.with_borrow_mut(|sweep| {
                     let now = Instant::now();
                     let dt = sweep.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
-                    sweep.step(columns, &tier, on, prefill, tps, dt)
+                    sweep.step(columns, &tier, on, prefill, tps, dt, false)
                 });
                 for (i, &t) in tier.iter().enumerate() {
                     let at = place(i);
@@ -258,16 +403,14 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                     }
                 }
             } else {
-                // The engine's routed lookups arrive per decode window, so prefill
-                // would otherwise leave the map static. Run the same forward-pass
-                // sweep the dense map uses, prefill-only (wider band), and fold its
-                // heat into the glow so decode keeps its routed-driven animation.
-                // SWEEP is shared with the dense branch above; a model is one kind
-                // or the other, so only one of them ever steps it.
-                let sweep = SWEEP.with_borrow_mut(|sweep| {
+                // The engine emits no routing while a prompt is read, so prefill would
+                // otherwise leave the map static. Simulate the MoE look instead: light a
+                // scattered set of experts and rotate it as the read proceeds, then fold
+                // the heat into the glow so decode keeps its routed-driven animation.
+                let prefill_heat = MOE_PREFILL.with_borrow_mut(|mp| {
                     let now = Instant::now();
-                    let dt = sweep.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
-                    sweep.step(columns, &tier, prefill, prefill, tps, dt)
+                    let dt = mp.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
+                    mp.step(columns, &tier, prefill, rate, dt, still)
                 });
                 GLOW.with_borrow_mut(|glow| {
                     let now = Instant::now();
@@ -277,7 +420,7 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                         let at = place(i);
                         let used = recent.get(i).copied().unwrap_or(0.);
                         stone.add(TIERS[t.min(3)].0, 0.14 + 0.26 * (1. - (-used / usual / 6.).exp()), at, radius);
-                        let heat = glow.heat[i].max(sweep.get(i).copied().unwrap_or(0.));
+                        let heat = glow.heat[i].max(prefill_heat.get(i).copied().unwrap_or(0.));
                         let spark = glow.spark[i];
                         let lit = heat.max(spark * 0.9);
                         if lit < 0.04 {
@@ -344,7 +487,7 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GAP, Glow, describe, has_map, json, layout, targets};
+    use super::{GAP, Glow, MoePrefill, Sweep, describe, has_map, json, layout, targets};
 
     #[test]
     fn the_grid_fills_the_space_with_full_rows() {
@@ -383,9 +526,60 @@ mod tests {
         assert_eq!(describe(2, 0.), "RAM");
     }
     #[test]
-    fn only_a_model_with_experts_has_a_map() {
+    fn a_model_with_experts_or_weights_has_a_map() {
         assert!(has_map(&json!({"experts_map": {"kind": "experts", "tier": [0, 1]}})));
-        assert!(!has_map(&json!({"experts_map": {"kind": "weights", "tier": [0, 1]}})));
+        assert!(has_map(&json!({"experts_map": {"kind": "weights", "tier": [0, 1]}})));
+        assert!(!has_map(&json!({"experts_map": {"kind": "experts", "tier": []}})));
         assert!(!has_map(&json!({"experts_map": null})));
+    }
+    #[test]
+    fn a_finite_sweep_makes_one_pass_and_restarts_when_off() {
+        let mut sweep = Sweep::default();
+        let tier = vec![0; 48]; // 12 rows of 4 columns
+        for _ in 0..200 {
+            sweep.step(4, &tier, true, true, 25., 0.05, true);
+        }
+        assert!(sweep.pos < 12.0, "the pass must not wrap past the last row: {}", sweep.pos);
+        assert!(sweep.pos >= 11.0, "the pass must reach the end: {}", sweep.pos);
+        sweep.step(4, &tier, false, false, 25., 0.05, true);
+        assert_eq!(sweep.pos, 0.0, "a finished pass restarts from the top");
+    }
+    #[test]
+    fn moe_prefill_lights_some_experts_and_cools_when_the_read_ends() {
+        let mut mp = MoePrefill::default();
+        let tier = vec![0; 48];
+        mp.step(4, &tier, true, 25., 0.05, false);
+        let lit = mp.active.iter().filter(|v| **v).count();
+        assert!(lit > 0 && lit < 48, "a scattered set is lit: {lit}");
+        for _ in 0..120 {
+            mp.step(4, &tier, false, 25., 0.05, false);
+        }
+        assert!(mp.heat.iter().all(|h| *h < 0.01), "the glow cools away once the read ends");
+    }
+    #[test]
+    fn moe_prefill_rotates_to_a_new_pattern_as_the_read_proceeds() {
+        let mut mp = MoePrefill::default();
+        let tier = vec![0; 48];
+        mp.step(4, &tier, true, 25., 0.05, false);
+        let (first_active, first_kind) = (mp.active.clone(), mp.kind);
+        let mut rotated = false;
+        for _ in 0..400 {
+            mp.step(4, &tier, true, 25., 0.05, false);
+            if mp.active != first_active || mp.kind != first_kind {
+                rotated = true;
+                break;
+            }
+        }
+        assert!(rotated, "the lit set rotates while the read runs");
+    }
+    #[test]
+    fn moe_prefill_holds_a_static_set_under_reduced_motion() {
+        let mut mp = MoePrefill::default();
+        let tier = vec![0; 48];
+        mp.step(4, &tier, true, 25., 0.05, true);
+        let held = mp.heat.clone();
+        mp.step(4, &tier, true, 25., 0.05, true);
+        assert_eq!(held, mp.heat, "reduced motion holds the lit set static");
+        assert!(mp.heat.iter().any(|h| *h > 0.), "but something is lit");
     }
 }
