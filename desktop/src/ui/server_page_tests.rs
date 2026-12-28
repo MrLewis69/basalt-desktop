@@ -635,7 +635,7 @@ fn the_expert_map_sits_beside_the_graph_and_a_narrow_window_switches_between_the
         assert_eq!(shown(win), expected, "{button}");
     }
     show(win, 1400., "weights");
-    assert_eq!(shown(win), (true, false), "a dense model has no map");
+    assert_eq!(shown(win), (true, true), "a dense model shows its weights map");
 }
 
 #[gpui::test]
