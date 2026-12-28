@@ -47,10 +47,9 @@ impl State {
     /// A load asked from the models list: the row says "Loading" at once, not when the engine's next report comes.
     pub fn load_model(&mut self, alias: &str) {
         self.choose_model(alias);
-        if self.model_action_available("load", alias) {
+        if self.model_action_available("load", alias) && self.ask_engine_for("load", Some(alias)) {
             self.cache.insert(LOADING.into(), json!(alias));
         }
-        self.ask_engine_for("load", Some(alias));
     }
     /// Use the pack: add it to the config if needed, then start it.
     pub fn use_pack(&mut self, pack: &V) {
@@ -193,7 +192,9 @@ impl State {
                 let ours = self.data("want-started") == true && !begun && self.preloads();
                 let id = text(&m["id"]).to_owned();
                 match text(&m["status"]["value"]) {
-                    "loaded" if m["asleep"] == true => self.ask_engine_for("wake", Some(&id)),
+                    "loaded" if m["asleep"] == true => {
+                        self.ask_engine_for("wake", Some(&id));
+                    }
                     "loaded" => {
                         self.cache.remove(WANT);
                         if self.cache.remove(STAY).is_some() {
@@ -203,9 +204,10 @@ impl State {
                         self.chat.picked = id;
                     }
                     "unloaded" | "failed" if self.data("want-sent") != true && !ours => {
-                        self.cache.insert("want-sent".into(), json!(true));
-                        self.cache.insert(LOADING.into(), json!(id));
-                        self.ask_engine_for("load", Some(&id));
+                        if self.ask_engine_for("load", Some(&id)) {
+                            self.cache.insert("want-sent".into(), json!(true));
+                            self.cache.insert(LOADING.into(), json!(id));
+                        }
                     }
                     "failed" => {
                         self.cache.remove(WANT);
@@ -437,6 +439,95 @@ mod tests {
         s.frame = qwen4_first;
         s.drive_model();
         assert!(posts(&s).iter().all(|p| p[1] != "/v1/load"));
+    }
+    #[test]
+    fn a_load_from_the_models_list_clears_when_the_engine_reports_loaded() {
+        // Muse loaded, Qwen unloaded: ask for Qwen from the models list.
+        let mut s = state(json!([
+            {"id": "qwen4", "status": {"value": "loaded"}},
+            {"id": "qwen3", "status": {"value": "unloaded"}}
+        ]));
+        s.load_model("qwen3");
+        assert_eq!(s.loading_model(), "qwen3");
+        assert_eq!(posts(&s), [json!(["POST", "/v1/load", {"model": "qwen3"}])]);
+        // the engine reports Qwen loading, Muse unloaded
+        s.frame = json!({"models": [
+            {"id": "qwen4", "status": {"value": "unloaded"}},
+            {"id": "qwen3", "status": {"value": "loading"}}
+        ]});
+        s.cache.remove("engine-busy");
+        s.drive_model();
+        assert_eq!(s.loading_model(), "qwen3");
+        // the engine reports Qwen loaded
+        s.frame = json!({"models": [
+            {"id": "qwen4", "status": {"value": "unloaded"}},
+            {"id": "qwen3", "status": {"value": "loaded"}}
+        ]});
+        s.drive_model();
+        assert_eq!(s.loading_model(), "");
+    }
+    #[test]
+    fn a_load_asked_while_the_engine_is_busy_does_not_claim_to_be_loading() {
+        let mut s = state(json!([
+            {"id": "qwen4", "status": {"value": "loaded"}},
+            {"id": "qwen3", "status": {"value": "unloaded"}}
+        ]));
+        // a previous action is still in flight: the load is dropped, not shown as loading
+        s.cache.insert("engine-busy".into(), json!(true));
+        s.load_model("qwen3");
+        assert_eq!(s.loading_model(), "");
+        assert!(s.outbox.is_empty());
+        assert!(s.notice.contains("busy"));
+        // once the engine is free, the same load goes out and is shown as loading
+        s.cache.remove("engine-busy");
+        s.load_model("qwen3");
+        assert_eq!(s.loading_model(), "qwen3");
+        assert_eq!(posts(&s), [json!(["POST", "/v1/load", {"model": "qwen3"}])]);
+    }
+    #[test]
+    fn an_unload_asked_while_the_engine_is_busy_says_so_instead_of_showing_nothing() {
+        let mut s = state(json!([{"id": "qwen4", "status": {"value": "loaded"}}]));
+        s.cache.insert("engine-busy".into(), json!(true));
+        s.ask_engine_for("unload", Some("qwen4"));
+        assert_eq!(s.modal.as_deref(), None);
+        assert!(s.outbox.is_empty());
+        assert!(s.notice.contains("busy"));
+    }
+
+    #[test]
+    fn unload_after_a_load_that_reported_loaded_shows_the_confirmation() {
+        let mut s = state(json!([
+            {"id": "qwen4", "status": {"value": "loaded"}},
+            {"id": "qwen3", "status": {"value": "unloaded"}}
+        ]));
+        s.load_model("qwen3");
+        assert_eq!(s.loading_model(), "qwen3");
+        // the load request replies, clearing engine-busy
+        let id = s.outbox[0]["id"].clone();
+        s.receive(json!({"id": id, "reply": {"ok": true, "value": {"status": "loaded"}}}));
+        // engine reports qwen3 loaded
+        s.frame = json!({"models": [
+            {"id": "qwen4", "status": {"value": "unloaded"}},
+            {"id": "qwen3", "status": {"value": "loaded"}}
+        ]});
+        s.drive_model();
+        assert_eq!(s.loading_model(), "");
+        // unload from the models list should show the confirmation
+        s.ask_engine_for("unload", Some("qwen3"));
+        assert_eq!(s.modal.as_deref(), Some("engine-confirm"));
+        assert_eq!(s.data("engine-confirm")["op"], "unload");
+        assert_eq!(s.data("engine-confirm")["target"], "qwen3");
+    }
+    #[test]
+    fn confirming_an_unload_while_the_engine_became_busy_says_so_instead_of_vanishing() {
+        let mut s = state(json!([{"id": "qwen4", "status": {"value": "loaded"}}]));
+        s.ask_engine_for("unload", Some("qwen4"));
+        assert_eq!(s.modal.as_deref(), Some("engine-confirm"));
+        // another action starts while the confirmation is open: the engine becomes busy
+        s.cache.insert("engine-busy".into(), json!(true));
+        s.confirm_engine();
+        assert!(s.outbox.is_empty(), "no unload was sent");
+        assert!(s.notice.contains("busy"), "the person was told why: {}", s.notice);
     }
     #[test]
     fn a_new_pack_is_planned_first_and_added_once_at_the_context_that_fits() {

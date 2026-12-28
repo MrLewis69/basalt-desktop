@@ -341,6 +341,7 @@ impl State {
                             if s.server["state"] == "running" && v.is_object() {
                                 s.frame = v;
                                 s.history.record(&s.frame, chrono::Local::now().timestamp());
+                                s.drive_model();
                                 s.sync_engine_models();
                             }
                         });
@@ -468,6 +469,9 @@ impl State {
         // Late replies from the previous server cannot populate the new view.
         self.bench.reset_run();
         self.pending.clear();
+        // a request in flight when the connection changes never replies: do not strand the engine as busy
+        self.cache.remove("engine-busy");
+        self.cache.remove("engine-power");
         self.clear_engine_models();
         self.machine = m;
         self.page = Page::Checking;
@@ -1023,6 +1027,28 @@ mod tests {
         let req = s.outbox.iter().rev().find(|q| q["args"][1] == "/m/v1/state").unwrap().clone();
         s.receive(json!({"id": req["id"], "reply": {"ok": true, "value": {"models": [{"id": "m", "status": {"value": "unloaded"}}]}}}));
         assert_eq!(s.frame["models"][0]["status"]["value"], "unloaded");
+    }
+    #[test]
+    fn server_transition_refetch_clears_a_wiped_loading_model() {
+        let mut s = State::default();
+        s.config = json!({"text": r#"{"models":[{"alias":"qwen4","model":"/m/Qwen4.basalt"},{"alias":"qwen3","model":"/m/Qwen3.basalt"}]}"#});
+        s.server = json!({"state": "running", "port": 8080, "pid": 7});
+        s.frame = json!({"models": [
+            {"id": "qwen4", "status": {"value": "loaded"}},
+            {"id": "qwen3", "status": {"value": "unloaded"}}
+        ]});
+        s.load_model("qwen3");
+        assert_eq!(s.loading_model(), "qwen3");
+        // A pid change wipes the frame; the re-fetch restores it with qwen3 loaded.
+        s.stream(&json!({"type": "server", "state": "running", "pid": 8}));
+        assert!(s.frame.is_null());
+        assert_eq!(s.loading_model(), "qwen3");
+        let req = s.outbox.iter().rev().find(|q| q["args"][1] == "/m/v1/state").unwrap().clone();
+        s.receive(json!({"id": req["id"], "reply": {"ok": true, "value": {"models": [
+            {"id": "qwen4", "status": {"value": "unloaded"}},
+            {"id": "qwen3", "status": {"value": "loaded"}}
+        ]}}}));
+        assert_eq!(s.loading_model(), "");
     }
     #[test]
     fn server_events_keep_the_fields_they_do_not_carry() {
