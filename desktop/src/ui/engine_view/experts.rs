@@ -118,20 +118,10 @@ impl Sweep {
     fn cooling(&self) -> bool {
         self.heat.iter().any(|v| *v > 0.01)
     }
-    /// Advance `dt` seconds and return the heat of every cell. A finite sweep (the MoE
-    /// prefill pass) makes a single trip and stops at the last row instead of wrapping,
-    /// then restarts from the top once it is off; the looping sweep is for dense decode.
+    /// Advance `dt` seconds and return the heat of every cell. The sweep loops
+    /// through the rows and wraps back to the top.
     #[allow(clippy::too_many_arguments)]
-    fn step(
-        &mut self,
-        columns: usize,
-        tier: &[usize],
-        on: bool,
-        prefill: bool,
-        tps: f32,
-        dt: f32,
-        finite: bool,
-    ) -> Vec<f32> {
+    fn step(&mut self, columns: usize, tier: &[usize], on: bool, prefill: bool, tps: f32, dt: f32) -> Vec<f32> {
         if self.heat.len() != tier.len() {
             self.heat = vec![0.; tier.len()];
         }
@@ -144,15 +134,9 @@ impl Sweep {
         if on && dt > 0. {
             let row0 = (self.pos as usize) % rows.max(1);
             self.pos += dt * rows as f32 / period * if slow(row0) { 0.3 } else { 1. };
-            if finite {
-                if self.pos >= rows as f32 {
-                    self.pos = rows as f32 - 1e-3;
-                }
-            } else if self.pos >= rows as f32 {
+            if self.pos >= rows as f32 {
                 self.pos -= rows as f32;
             }
-        } else if finite && !on {
-            self.pos = 0.;
         }
         let row = (self.pos as usize) % rows.max(1);
         let band = if prefill { 3 } else { 1 };
@@ -173,7 +157,6 @@ impl Sweep {
 /// would sit static. Light a scattered set of experts — the way a real MoE prompt routes —
 /// and rotate the set as the read proceeds. Purely decorative: it simulates the look of
 /// MoE prefill, not the actual routing, which the desktop cannot see mid-prompt.
-#[derive(Default)]
 struct MoePrefill {
     active: Vec<bool>,
     heat: Vec<f32>,
@@ -183,6 +166,31 @@ struct MoePrefill {
     was_prefill: bool,
     last: Option<Instant>,
     seed: u32,
+}
+impl Default for MoePrefill {
+    fn default() -> Self {
+        Self {
+            active: Vec::new(),
+            heat: Vec::new(),
+            phase: 0.,
+            timer: 0.,
+            kind: 0,
+            was_prefill: false,
+            last: None,
+            seed: Self::seed(),
+        }
+    }
+}
+impl MoePrefill {
+    fn seed() -> u32 {
+        // Decorative only: vary the pattern between runs instead of replaying
+        // the same sequence every time.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9e3779b9);
+        (nanos as u32) ^ ((nanos >> 32) as u32) ^ std::process::id().wrapping_mul(0x9e3779b1)
+    }
 }
 thread_local!(static MOE_PREFILL: RefCell<MoePrefill> = RefCell::default());
 
@@ -249,6 +257,11 @@ impl MoePrefill {
                     }
                 }
             }
+        }
+        if !self.active.iter().any(|v| *v) {
+            // A random slice can come up empty; light one cell so the map
+            // never sits dark while a read is running.
+            self.active[0] = true;
         }
     }
     /// Advance `dt` seconds and return the heat of every cell. While a read runs, the lit
@@ -400,7 +413,7 @@ pub(super) fn map(s: &State, height: f32, cx: &Cx) -> Stateful<Div> {
                 let heat = SWEEP.with_borrow_mut(|sweep| {
                     let now = Instant::now();
                     let dt = sweep.last.replace(now).map_or(0., |t| (now - t).as_secs_f32().min(0.1));
-                    sweep.step(columns, &tier, on, prefill, tps, dt, false)
+                    sweep.step(columns, &tier, on, prefill, tps, dt)
                 });
                 for (i, &t) in tier.iter().enumerate() {
                     let at = place(i);
@@ -547,16 +560,14 @@ mod tests {
         assert!(!has_map(&json!({"experts_map": null})));
     }
     #[test]
-    fn a_finite_sweep_makes_one_pass_and_restarts_when_off() {
+    fn the_sweep_loops_through_the_rows() {
         let mut sweep = Sweep::default();
         let tier = vec![0; 48]; // 12 rows of 4 columns
         for _ in 0..200 {
-            sweep.step(4, &tier, true, true, 25., 0.05, true);
+            sweep.step(4, &tier, true, true, 25., 0.05);
         }
-        assert!(sweep.pos < 12.0, "the pass must not wrap past the last row: {}", sweep.pos);
-        assert!(sweep.pos >= 11.0, "the pass must reach the end: {}", sweep.pos);
-        sweep.step(4, &tier, false, false, 25., 0.05, true);
-        assert_eq!(sweep.pos, 0.0, "a finished pass restarts from the top");
+        assert!(sweep.pos < 12.0, "the sweep wraps past the last row: {}", sweep.pos);
+        assert!(sweep.pos > 0.0, "the sweep keeps moving: {}", sweep.pos);
     }
     #[test]
     fn moe_prefill_lights_some_experts_and_cools_when_the_read_ends() {
